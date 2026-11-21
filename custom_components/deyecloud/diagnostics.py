@@ -1,71 +1,68 @@
-"""Diagnostics: raw Deye Cloud responses for this inverter (secrets redacted)."""
-import json
-import time
-from urllib import request
+"""Diagnostics: raw Deye Cloud read responses for this inverter (personal data redacted).
 
-from homeassistant.components.diagnostics import async_redact_data
+Only plain reads: the live register read is a command through the logger, so its last
+cached answer is shown instead of sending a new one.
+"""
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 
+from .api import DeyeApiError
 from .const import (
-    DOMAIN, CONF_APP_ID, CONF_APP_SECRET, CONF_EMAIL, CONF_PASSWORD, CONF_STATION_ID,
+    DOMAIN, CONF_APP_ID, CONF_APP_SECRET, CONF_DEVICE_SN, CONF_EMAIL, CONF_PASSWORD,
+    CONF_STATION_ID,
 )
 
-TO_REDACT = {CONF_APP_ID, CONF_APP_SECRET, CONF_EMAIL, CONF_PASSWORD, "accessToken"}
+REDACTED = "**REDACTED**"
+# Matched case-insensitively, at any depth; also as the "key" of {key, value} items
+# (the /device/latest dataList reports the serial number that way).
+TO_REDACT = {k.lower() for k in (
+    CONF_APP_ID, CONF_APP_SECRET, CONF_EMAIL, CONF_PASSWORD, CONF_DEVICE_SN, CONF_STATION_ID,
+    "appId", "appSecret", "email", "password", "token", "accessToken",
+    "deviceSn", "sn", "serialNumber", "loggerSn", "stationId", "id",
+    "lat", "lon", "lng", "latitude", "longitude", "locationLat", "locationLng",
+    "address", "locationAddress",
+)}
 
 
-def _get(client, path: str) -> dict:
-    req = request.Request(
-        f"{client._base_url}{path}",
-        headers={"Authorization": f"bearer {client._get_token()}"},
-        method="GET",
-    )
-    with request.urlopen(req, timeout=15) as r:
-        return json.loads(r.read().decode())
-
-
-def _safe(fn):
-    try:
-        return fn()
-    except Exception as e:  # diagnostics must never fail as a whole
-        return {"error": repr(e)}
-
-
-def _dynamic_control_read(client) -> dict:
-    resp = client._post("/strategy/dynamicControl/read", {"deviceSn": client.device_sn})
-    order_id = resp.get("orderId")
-    if not order_id:
-        return {"response": resp}
-    order = {}
-    for _ in range(12):
-        time.sleep(3)
-        order = _get(client, f"/order/{order_id}")
-        if order.get("status") not in (0, 100):
-            break
-    return {"response": resp, "order": order}
+def redact(obj):
+    if isinstance(obj, dict):
+        if str(obj.get("key", "")).lower() in TO_REDACT and "value" in obj:
+            return {**obj, "value": REDACTED}
+        return {k: REDACTED if str(k).lower() in TO_REDACT else redact(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [redact(v) for v in obj]
+    return obj
 
 
 def _collect(client, station_id) -> dict:
     sn = client.device_sn
+
+    def safe(path, payload):
+        try:
+            return client._post(path, payload)
+        except DeyeApiError as e:  # diagnostics must never fail as a whole
+            return {"error": repr(e)}
+
     return {
-        "device_latest": _safe(lambda: client._post("/device/latest", {"deviceList": [sn]})),
-        "measure_points": _safe(lambda: client._post("/device/measurePoints", {"deviceSn": sn})),
-        "config_system": _safe(lambda: client._post("/config/system", {"deviceSn": sn})),
-        "config_tou": _safe(lambda: client._post("/config/tou", {"deviceSn": sn})),
-        "config_battery": _safe(lambda: client._post("/config/battery", {"deviceSn": sn})),
-        "station_latest": _safe(lambda: client._post("/station/latest", {"stationId": int(station_id)}))
+        "device_latest": safe("/device/latest", {"deviceList": [sn]}),
+        "measure_points": safe("/device/measurePoints", {"deviceSn": sn}),
+        "config_system": safe("/config/system", {"deviceSn": sn}),
+        "config_tou": safe("/config/tou", {"deviceSn": sn}),
+        "config_battery": safe("/config/battery", {"deviceSn": sn}),
+        "station_latest": safe("/station/latest", {"stationId": int(station_id)})
         if station_id else {"error": "no station id"},
-        "dynamic_control_read": _safe(lambda: _dynamic_control_read(client)),
     }
 
 
 async def async_get_config_entry_diagnostics(hass: HomeAssistant, entry: ConfigEntry) -> dict:
     coordinator = hass.data[DOMAIN][entry.entry_id]
-    raw = await hass.async_add_executor_job(
-        _collect, coordinator.client, entry.data.get(CONF_STATION_ID)
-    )
-    return {
-        "entry_data": async_redact_data(dict(entry.data), TO_REDACT),
+    client = coordinator.client
+    raw = await hass.async_add_executor_job(_collect, client, entry.data.get(CONF_STATION_ID))
+    raw["dynamic_control_read_cached"] = client.last_settings_order
+    return redact({
+        "entry_data": dict(entry.data),
+        "entry_options": dict(entry.options),
+        "profile": client.profile.id,
         "coordinator_data": coordinator.data,
-        "api": async_redact_data(raw, TO_REDACT),
-    }
+        "api": raw,
+    })

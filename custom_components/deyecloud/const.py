@@ -8,6 +8,7 @@ CONF_STATION_ID      = "station_id"
 CONF_DEVICE_SN       = "device_sn"
 CONF_RATED_POWER     = "rated_power"
 CONF_REFRESH_INTERVAL = "refresh_interval"
+CONF_PROFILE         = "profile"  # model profile id (profiles.py); options override data
 
 DEFAULT_RATED_POWER      = 15000
 DEFAULT_REFRESH_INTERVAL = 300  # seconds — telemetry poll, clock-aligned to 5-min marks
@@ -40,6 +41,7 @@ ENERGY_PATTERN_LABELS = {
 }
 
 SERVICE_SET_TOU_SCHEDULE = "set_tou_schedule"
+ATTR_CONFIG_ENTRY_ID = "config_entry_id"  # set_tou_schedule target
 
 WORK_MODE_LABELS = {
     WORK_MODE_ZERO_EXPORT:   "Zero Export to CT",

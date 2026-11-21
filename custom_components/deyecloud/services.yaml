@@ -2,10 +2,20 @@ set_tou_schedule:
   name: Set time-of-use schedule
   description: >-
     Write the inverter's full time-of-use schedule (1 to 6 slots). Each slot runs from its
-    time until the next slot's time; the last one runs until the first. With grid charge on,
+    time until the next slot's time. With grid charge on,
     the slot charges the battery from the grid up to its SOC; with it off, the SOC is the
-    discharge floor. Missing slots are filled with 00:00 copies of the last one.
+    discharge floor. Times must be ascending (5-minute steps). The inverter always holds 6
+    slots: a shorter schedule is padded with 00:00 copies of the last slot, so that slot runs
+    until midnight and midnight-to-first-slot uses its SOC (start at 00:00 to avoid surprises).
+    A missing power is the rated power; 0 stays 0.
   fields:
+    config_entry_id:
+      name: Inverter
+      description: Config entry of the inverter. Required when more than one is configured.
+      required: false
+      selector:
+        config_entry:
+          integration: deyecloud
     slots:
       name: Slots
       description: List of {time "HH:MM", grid_charge true/false, soc 0-100, power W (optional)}.

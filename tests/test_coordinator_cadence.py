@@ -1,37 +1,15 @@
 """Cadence + dirty-flag logic for DeyeCoordinator.
 
-Exercises the real production methods (_config_due, _carry_forward_config,
-mark_config_dirty) without the Home Assistant test harness by building the
-instance with object.__new__ and setting only the attributes those methods use.
+Exercises the real production methods without the Home Assistant test harness
+(HA stubs in conftest.py) by building the instance with object.__new__ and
+setting only the attributes those methods use.
 """
 import asyncio
-import sys
-import types
-from pathlib import Path
-
-# Stub the HA modules the coordinator imports at module load, so the real
-# coordinator module can be imported standalone.
-_duc = types.ModuleType("homeassistant.helpers.update_coordinator")
-class _DUC:  # minimal stand-in for DataUpdateCoordinator
-    pass
-class _UpdateFailed(Exception):
-    pass
-_duc.DataUpdateCoordinator = _DUC
-_duc.UpdateFailed = _UpdateFailed
-sys.modules.setdefault("homeassistant", types.ModuleType("homeassistant"))
-sys.modules.setdefault("homeassistant.helpers", types.ModuleType("homeassistant.helpers"))
-sys.modules["homeassistant.helpers.update_coordinator"] = _duc
-
-# Register the package by path WITHOUT running its __init__.py (which pulls in
-# heavy HA modules). coordinator.py only needs the stubbed update_coordinator
-# plus its stdlib-only siblings (.api, .const).
-_pkg_dir = Path(__file__).resolve().parents[1] / "custom_components" / "deyecloud"
-_pkg = types.ModuleType("deyecloud")
-_pkg.__path__ = [str(_pkg_dir)]
-sys.modules["deyecloud"] = _pkg
-
 import importlib
+
 coordinator = importlib.import_module("deyecloud.coordinator")
+api = importlib.import_module("deyecloud.api")
+profiles = importlib.import_module("deyecloud.profiles")
 DeyeCoordinator = coordinator.DeyeCoordinator
 
 
@@ -44,14 +22,19 @@ def _make(config_interval=900, settings_interval=21600, settings_retry=1800):
     c._next_settings_read = 0.0
     c._config_dirty = False
     c._settings_dirty = False
+    c._settings_busy = False
     c._settings_keys = frozenset()
     c._config_gen = 0
-    c.data = None
+    c._failing = set()
+    c.client = _Client()
+    c.data = {}  # not the first refresh (that one defers the settings read)
     return c
 
 
 class _Client:
     """Records the config reads. read_settings is the only one sent through the logger."""
+
+    profile = profiles.SINGLE_PHASE_LP1  # has a register map
 
     def __init__(self, settings_error=None, during_settings=None, settings=None):
         self.calls = []
@@ -60,15 +43,18 @@ class _Client:
         self._settings_error = settings_error
         self._during_settings = during_settings
 
-    def read_system(self):
-        self.calls.append("system")
-        return dict(self.system)
+    def read_config(self, path):
+        if path == "/config/system":
+            self.calls.append("system")
+            return {"systemWorkMode": self.system["work_mode"]}
+        self.calls.append("battery")
+        return {}
 
     def read_tou(self):
         self.calls.append("tou")
         return {"tou_slots": []}
 
-    def read_settings(self):
+    async def read_settings(self):
         self.calls.append("settings")
         if self._during_settings:
             self._during_settings()
@@ -82,16 +68,29 @@ class _Client:
 
 
 class _Hass:
+    def __init__(self):
+        self.tasks = []
+
     async def async_add_executor_job(self, func, *args):
         return func(*args)
 
+    def async_create_background_task(self, coro, name):
+        self.tasks.append(asyncio.ensure_future(coro))
+
 
 def _read_config(c, client):
+    """One config poll as the real coordinator runs it: the poll's data becomes
+    coordinator.data, then the background register read (if started) finishes."""
     c.client = client
     c.hass = _Hass()
     data = {"battery_soc": 50}
-    asyncio.run(c._read_config(data))
-    return data
+
+    async def poll():
+        await c._read_config(data)
+        c.data = data
+        await asyncio.gather(*c.hass.tasks)
+    asyncio.run(poll())
+    return c.data
 
 
 def test_config_due_on_first_run():
@@ -168,7 +167,7 @@ def test_regular_config_read_skips_the_settings_command(monkeypatch):
     c._next_settings_read = 1000.0 + 21600
     client = _Client()
     _read_config(c, client)
-    assert client.calls == ["system", "tou", "alerts"]
+    assert client.calls == ["system", "battery", "tou", "alerts"]
 
 
 def test_settings_command_sent_when_due_then_rescheduled(monkeypatch):
@@ -176,7 +175,7 @@ def test_settings_command_sent_when_due_then_rescheduled(monkeypatch):
     monkeypatch.setattr(coordinator.time, "monotonic", lambda: 1000.0)
     client = _Client()
     data = _read_config(c, client)
-    assert client.calls == ["system", "tou", "settings", "alerts"]
+    assert client.calls == ["system", "battery", "tou", "alerts", "settings"]
     assert data["grid_charge"] is True
     assert c._next_settings_read == 1000.0 + 21600
     assert c._settings_due() is False
@@ -186,7 +185,7 @@ def test_failed_settings_command_backs_off(monkeypatch):
     c = _make(settings_retry=1800)
     monkeypatch.setattr(coordinator.time, "monotonic", lambda: 1000.0)
     c.mark_config_dirty()
-    _read_config(c, _Client(settings_error=RuntimeError("status 500, error 540")))
+    _read_config(c, _Client(settings_error=api.DeyeApiError("status 500, error 540")))
     assert c._next_settings_read == 1000.0 + 1800
     assert c._settings_due() is False  # no retry on the next poll, even after a write
     assert c._config_due() is False    # system + TOU were read, so the config read counts
@@ -197,7 +196,7 @@ def test_write_during_read_keeps_settings_command_due(monkeypatch):
     monkeypatch.setattr(coordinator.time, "monotonic", lambda: 1000.0)
     c.data = {"grid_charge": False}  # optimistic value from the write
     data = _read_config(c, _Client(during_settings=c.mark_config_dirty))
-    assert data["grid_charge"] is False
+    assert data["grid_charge"] is False  # the register read is not merged over the write
     assert c._settings_due() is True
     assert c._config_due() is True
 
@@ -211,7 +210,7 @@ def test_regular_read_keeps_register_values_over_the_cloud_cache(monkeypatch):
     assert c.data["work_mode"] == "ZERO_EXPORT_TO_CT"
     now[0] += 900
     data = _read_config(c, client)    # regular read: no command, the cache says SELLING_FIRST
-    assert client.calls[-3:] == ["system", "tou", "alerts"]
+    assert client.calls[-4:] == ["system", "battery", "tou", "alerts"]
     assert data["work_mode"] == "ZERO_EXPORT_TO_CT"
 
 
@@ -221,7 +220,7 @@ def test_failed_settings_command_keeps_the_written_value(monkeypatch):
     c._settings_keys = frozenset({"work_mode"})
     c.data = {"work_mode": "ZERO_EXPORT_TO_LOAD"}  # optimistic value from a write
     c.mark_config_dirty()
-    data = _read_config(c, _Client(settings_error=RuntimeError("status 500, error 540")))
+    data = _read_config(c, _Client(settings_error=api.DeyeApiError("status 500, error 540")))
     assert data["work_mode"] == "ZERO_EXPORT_TO_LOAD"  # not the cache's SELLING_FIRST
 
 
@@ -255,6 +254,66 @@ def test_carry_forward_does_not_overwrite_fresh_values():
     fresh = {"work_mode": "SELLING_FIRST"}  # just read from cloud
     c._carry_forward_config(fresh)
     assert fresh["work_mode"] == "SELLING_FIRST"  # not clobbered by stale value
+
+
+def test_first_refresh_defers_the_settings_command(monkeypatch):
+    c = _make()
+    c.data = None  # first refresh: setup must not wait for a command through the logger
+    monkeypatch.setattr(coordinator.time, "monotonic", lambda: 1000.0)
+    client = _Client()
+    _read_config(c, client)
+    assert "settings" not in client.calls
+    assert c._settings_due() is True  # left for async_read_settings_now
+
+
+def test_background_settings_read_merges_into_data(monkeypatch):
+    c = _make()
+    monkeypatch.setattr(coordinator.time, "monotonic", lambda: 1000.0)
+    c.data = {"battery_soc": 50}
+    c.hass = _Hass()
+    c.client = _Client(settings={"solar_sell": True})
+
+    async def run():
+        c.start_settings_read()
+        assert c._settings_due() is False  # running: not started twice
+        await asyncio.gather(*c.hass.tasks)
+    asyncio.run(run())
+    assert c.data == {"battery_soc": 50, "solar_sell": True}
+    assert c._settings_due() is False
+
+
+def test_poll_does_not_wait_for_the_register_read(monkeypatch):
+    # Regression: the command (up to ORDER_DEADLINE) used to run inside the refresh.
+    c = _make()
+    monkeypatch.setattr(coordinator.time, "monotonic", lambda: 1000.0)
+    c.hass = _Hass()
+    gate = []
+
+    class _Slow(_Client):
+        async def read_settings(self):
+            await asyncio.sleep(3600)
+
+    c.client = _Slow()
+
+    async def poll():
+        await asyncio.wait_for(c._read_config({}), 1)  # returns although settings hang
+        gate.append("done")
+        for t in c.hass.tasks:
+            t.cancel()
+    asyncio.run(poll())
+    assert gate == ["done"]
+
+
+def test_profile_without_register_map_never_sends_the_command(monkeypatch):
+    c = _make()
+    monkeypatch.setattr(coordinator.time, "monotonic", lambda: 1000.0)
+    client = _Client()
+    client.profile = profiles.THREE_PHASE_HYBRID
+    c.client = client
+    c.mark_config_dirty()
+    assert c._settings_due() is False
+    _read_config(c, client)
+    assert "settings" not in client.calls
 
 
 def test_carry_forward_noop_when_no_prior_data():

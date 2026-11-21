@@ -1,144 +1,143 @@
-"""Deye Cloud API client — stdlib only, no external dependencies."""
+"""Deye Cloud API client — stdlib only, no external dependencies.
+
+Reads are blocking (run them in an executor). Commands ("orders") are async: the
+HTTP calls go through the injected executor, the waits are asyncio sleeps, and one
+asyncio.Lock per client keeps a single command in flight per inverter.
+"""
+import asyncio
 import hashlib
 import http.client
 import json
-import threading
+import re
 import time
+from typing import Awaitable, Callable
 from urllib import request
 
 from .const import SERVERS, DEFAULT_SERVER, TOKEN_TTL, DEFAULT_RATED_POWER, DAYS
+from .profiles import DEFAULT_PROFILE, TEXT_TELEMETRY, Profile, decode_registers
 
 # /order/{id} status values
 ORDER_PENDING = (0, 100)
 ORDER_SUCCESS = 666
 
-ORDER_TIMEOUT = 60        # seconds to wait for the inverter to confirm a command
+ORDER_DEADLINE = 90       # seconds: whole command, busy retries included
 ORDER_POLL = 2            # seconds between /order/{id} polls
 BUSY_RETRIES = 3          # retries when the cloud says another command is still running
 BUSY_WAIT = 10            # seconds between those retries
 
-# Telemetry: result key -> candidate /device/latest keys (first present wins).
-# Single-phase LP1 inverters report L1L2 keys; three-phase ones report L1/L2/L3.
-NUMERIC_KEYS: dict[str, tuple[str, ...]] = {
-    "solar_power":             ("TotalDCInputPower", "TotalSolarPower"),
-    "pv1_power":               ("DCPowerPV1",),
-    "pv2_power":               ("DCPowerPV2",),
-    "pv1_voltage":             ("DCVoltagePV1",),
-    "pv2_voltage":             ("DCVoltagePV2",),
-    "pv1_current":             ("DCCurrentPV1",),
-    "pv2_current":             ("DCCurrentPV2",),
-    "house_load":              ("TotalConsumptionPower",),
-    "grid_power":              ("TotalGridPower",),
-    "ups_power":               ("UPSLoadPower",),
-    "battery_power":           ("BatteryPower",),
-    "battery_current":         ("BatteryCurrent",),
-    "battery_soc":             ("SOC",),
-    "battery_voltage":         ("BatteryVoltage",),
-    "battery_temp":            ("Temperature- Battery", "BMSTemperature"),
-    "inverter_temp":           ("AC Temperature",),
-    "dc_temp":                 ("DC Temperature",),
-    "daily_solar":             ("DailyActiveProduction", "PVDailyPowerGenerationActive"),
-    "daily_consumption":       ("DailyConsumption",),
-    "daily_grid_import":       ("DailyEnergyPurchased",),
-    "daily_grid_export":       ("DailyGridFeedIn",),
-    "daily_battery_charge":    ("DailyChargingEnergy",),
-    "daily_battery_discharge": ("DailyDischargingEnergy",),
-    "total_solar":             ("TotalActiveProduction", "PVCumulativePowerGenerationActive"),
-    "total_consumption":       ("CumulativeConsumption",),
-    "total_grid_import":       ("CumulativeEnergyPurchased", "TotalEnergyBuy"),
-    "total_grid_export":       ("CumulativeGridFeedIn", "TotalEnergySell"),
-    "total_battery_charge":    ("TotalChargeEnergy",),
-    "total_battery_discharge": ("TotalDischargeEnergy",),
-    "grid_voltage_l1":         ("GridVoltageL1L2", "GridVoltageL1"),
-    "grid_voltage_l2":         ("GridVoltageL2",),
-    "grid_voltage_l3":         ("GridVoltageL3",),
-    "grid_current":            ("GridCurrentL1L2", "GridCurrentL1"),
-    "grid_frequency":          ("GridFrequency",),
-    "grid_reactive_power":     ("GridTotalReactivePower",),
-    "load_voltage":            ("LoadVoltageL1L2", "LoadVoltageL1"),
-    "inverter_power_l1":       ("InverterOutputPowerL1L2", "InverterOutputPowerL1"),
-    "inverter_power_l2":       ("InverterOutputPowerL2",),
-    "inverter_power_l3":       ("InverterOutputPowerL3",),
-    "inverter_voltage":        ("ACVoltageRUA",),
-    "inverter_current":        ("ACCurrentRUA",),
-    "inverter_frequency":      ("ACOutputFrequencyR",),
-    "power_factor":            ("PowerFactor",),
-    "rated_power":             ("RatedPower",),
-    "bms_voltage":             ("BMSVoltage",),
-    "bms_current":             ("BMSCurrent",),
-    "bms_temperature":         ("BMSTemperature",),
-    "bms_soc":                 ("BMSSOC",),
-    "bms_charge_voltage":      ("BMSChargeVoltage",),
-    "bms_charge_current_limit":    ("ChargeCurrentLimit",),
-    "bms_discharge_current_limit": ("DischargeCurrentLimit",),
-}
-TEXT_KEYS: dict[str, tuple[str, ...]] = {
-    "grid_relay_status": ("GridRelayStatus",),
-    "firmware_main":     ("MAIN",),
-    "firmware_hmi":      ("HMI",),
-}
+MAX_SLOTS = 6
+# Charge window used when the schedule has none (read) or none is cached (write).
+TOU_DEFAULTS = {"charge_start": "11:00", "charge_end": "14:00", "charge_soc": 100, "discharge_soc": 6}
+_HHMM = re.compile(r"^([01]\d|2[0-3]):?([0-5]\d)(:00)?$")
 
-# /strategy/dynamicControl/read register map of single-phase LP1 hybrids
-# (hex address -> setting). Other models answer with other addresses; then
-# these settings are simply left out.
-_REG_WORK_MODE = "00F4"
-_REG_TOU = "00F8"
-_WORK_MODE_BY_VALUE = {0: "SELLING_FIRST", 1: "ZERO_EXPORT_TO_LOAD", 2: "ZERO_EXPORT_TO_CT"}
-_INT_REGISTERS = {
-    "00E6": "grid_charge_current",
-    "00D2": "max_charge_current",
-    "00D3": "max_discharge_current",
-    "00F5": "max_sell_power",
-    "0035": "max_solar_power",
-}
-_BOOL_REGISTERS = {"00E8": "grid_charge", "00F7": "solar_sell"}
-
-
-def decode_settings(registers: dict) -> dict:
-    regs = {str(k).upper().zfill(4): v for k, v in (registers or {}).items()}
-    if _REG_WORK_MODE not in regs or _REG_TOU not in regs:
-        return {}
-
-    def num(addr):
-        try:
-            return int(float(regs[addr]))
-        except (KeyError, TypeError, ValueError):
-            return None
-
-    out = {}
-    mode = num(_REG_WORK_MODE)
-    if mode in _WORK_MODE_BY_VALUE:
-        out["work_mode"] = _WORK_MODE_BY_VALUE[mode]
-    tou = num(_REG_TOU)
-    if tou is not None:
-        out["time_of_use"] = bool(tou & 1)
-    for addr, key in _INT_REGISTERS.items():
-        if (v := num(addr)) is not None:
-            out[key] = v
-    for addr, key in _BOOL_REGISTERS.items():
-        if (v := num(addr)) is not None:
-            out[key] = bool(v)
-    return out
+Executor = Callable[..., Awaitable]
 
 
 class DeyeApiError(Exception):
     pass
 
 
+def _int(value, default=None):
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return default
+
+
+# ── TOU schedule helpers (pure) ──────────────────────────────────────────────
+
+def normalize_time(value) -> str:
+    """'HH:MM', 'HHMM' or 'HH:MM:00' -> 'HH:MM' snapped down to 5 minutes."""
+    m = _HHMM.match(str(value).strip())
+    if not m:
+        raise DeyeApiError(f"time must be HH:MM, got {value!r}")
+    return f"{m.group(1)}:{int(m.group(2)) // 5 * 5:02d}"
+
+
+def trim_padding(slots: list[dict]) -> list[dict]:
+    """Drop the trailing 00:00 filler slots (see set_tou_slots) — slot 0 always stays."""
+    slots = list(slots)
+    while len(slots) > 1 and normalize_time(slots[-1]["time"]) == "00:00":
+        slots.pop()
+    return slots
+
+
+def validate_slots(slots: list[dict]) -> list[dict]:
+    """Normalised copies of 1..6 slots; times strictly ascending, soc 0-100, power >= 0."""
+    if not 1 <= len(slots) <= MAX_SLOTS:
+        raise DeyeApiError(f"A schedule needs 1 to {MAX_SLOTS} slots")
+    out = []
+    for s in slots:
+        soc, power = _int(s.get("soc")), s.get("power")
+        if soc is None or not 0 <= soc <= 100:
+            raise DeyeApiError(f"slot soc must be 0-100, got {s.get('soc')!r}")
+        if power is not None and (_int(power) is None or _int(power) < 0):
+            raise DeyeApiError(f"slot power must be >= 0, got {power!r}")
+        out.append({
+            "time": normalize_time(s["time"]),
+            "grid_charge": bool(s.get("grid_charge", False)),
+            "generator": bool(s.get("generator", False)),
+            "soc": soc,
+            "power": None if power is None else _int(power),
+        })
+    times = [s["time"] for s in out]
+    if any(a >= b for a, b in zip(times, times[1:])):
+        raise DeyeApiError(f"slot times must be ascending and unique (5-min steps): {times}")
+    return out
+
+
+def edit_schedule(slots: list[dict], key: str, value) -> list[dict] | None:
+    """Change one charge-window value in a cached schedule, leaving the other slots as
+    they are. None when the schedule has no grid-charge window to edit."""
+    slots = [dict(s) for s in trim_padding(slots)]
+    if key == "discharge_soc":
+        # The floor is slot 0's SOC; every non-charging slot sharing it moves with it.
+        floor = slots[0]["soc"]
+        for s in slots:
+            if not s.get("grid_charge") and s["soc"] == floor:
+                s["soc"] = int(value)
+        return slots
+    idx = next((i for i, s in enumerate(slots) if s.get("grid_charge")), None)
+    if idx is None:
+        return None
+    if key == "charge_soc":
+        slots[idx]["soc"] = int(value)
+    elif key == "charge_start":
+        slots[idx]["time"] = value
+    elif key == "charge_end":
+        if idx + 1 < len(slots):
+            slots[idx + 1]["time"] = value
+        elif len(slots) < MAX_SLOTS:
+            slots.append({**slots[0], "time": value, "grid_charge": False})
+        else:
+            return None
+    else:
+        raise ValueError(key)
+    return slots
+
+
+async def _to_thread(func, *args):
+    return await asyncio.to_thread(func, *args)
+
+
 class DeyeCloudClient:
     def __init__(self, app_id, app_secret, email, password, device_sn="",
-                 rated_power=DEFAULT_RATED_POWER, server=DEFAULT_SERVER):
+                 rated_power=DEFAULT_RATED_POWER, server=DEFAULT_SERVER,
+                 profile: Profile = DEFAULT_PROFILE, executor: Executor = _to_thread):
         self._app_id       = app_id
         self._app_secret   = app_secret
         self._email        = email
         self._password     = password
         self.device_sn     = device_sn
-        self._rated_power  = int(rated_power)
+        self.rated_power   = int(rated_power)
+        self.profile       = profile
         self._base_url     = SERVERS.get(server, SERVERS[DEFAULT_SERVER])
         self._token        = None
         self._token_expires = 0
+        self._run          = executor  # runs a blocking call off the event loop
         # The cloud runs one command per inverter at a time: serialize ours.
-        self._order_lock   = threading.Lock()
+        self._order_lock   = asyncio.Lock()
+        self.last_settings_order: dict | None = None  # raw answer, for diagnostics
 
     # ── HTTP ──────────────────────────────────────────────────────────────────
 
@@ -165,27 +164,28 @@ class DeyeCloudClient:
     def _get(self, path):
         return self._http("GET", path)
 
-    def _order(self, path: str, payload: dict) -> dict:
+    async def _order(self, path: str, payload: dict) -> dict:
         """Send a command and wait until the inverter confirms it (status 666)."""
-        with self._order_lock:
+        async with self._order_lock:
+            deadline = time.monotonic() + ORDER_DEADLINE
             for attempt in range(BUSY_RETRIES + 1):
-                resp = self._post(path, payload)
+                resp = await self._run(self._post, path, payload)
                 if resp.get("success"):
                     break
                 msg = str(resp.get("msg") or resp)
-                if "concurrent" in msg and attempt < BUSY_RETRIES:
-                    time.sleep(BUSY_WAIT)
+                if ("concurrent" in msg and attempt < BUSY_RETRIES
+                        and time.monotonic() + BUSY_WAIT < deadline):
+                    await asyncio.sleep(BUSY_WAIT)
                     continue
                 raise DeyeApiError(f"{path} rejected: {msg}")
             order_id = resp.get("orderId")
             if not order_id:
                 return resp  # applied synchronously
-            deadline = time.monotonic() + ORDER_TIMEOUT
             order: dict = {}
             while time.monotonic() < deadline:
-                time.sleep(ORDER_POLL)
+                await asyncio.sleep(ORDER_POLL)
                 try:
-                    order = self._get(f"/order/{order_id}")
+                    order = await self._run(self._get, f"/order/{order_id}")
                 except DeyeApiError:
                     continue  # one failed poll is not a failed command: keep polling
                 status = order.get("status")
@@ -196,7 +196,9 @@ class DeyeCloudClient:
                     raise DeyeApiError(
                         f"{path} failed on the inverter: status {status}, error {order.get('error')}"
                     )
-            raise DeyeApiError(f"{path} not confirmed within {ORDER_TIMEOUT} s (last status {order.get('status')})")
+            raise DeyeApiError(
+                f"{path} not confirmed within {ORDER_DEADLINE} s (last status {order.get('status')})"
+            )
 
     # ── Auth ──────────────────────────────────────────────────────────────────
 
@@ -246,83 +248,61 @@ class DeyeCloudClient:
 
     # ── Read ──────────────────────────────────────────────────────────────────
 
-    def read(self) -> dict:
-        """Telemetry only (/device/latest) — polled every cycle."""
+    def read_raw(self) -> dict:
+        """/device/latest as {key: value} (also used to detect the profile)."""
         resp = self._post("/device/latest", {"deviceList": [self.device_sn]})
         if not resp.get("success"):
             raise DeyeApiError(f"Read failed: {resp.get('msg')}")
-
-        raw = {
-            d["key"]: d["value"]
-            for d in resp["deviceDataList"][0]["dataList"]
-            if d.get("key")
-        }
-
-        # A key this model does not report (or a bad value) is None, not 0: a fake 0
-        # would look like a counter reset to the TOTAL_INCREASING energy sensors.
-        result: dict = {}
-        for key, candidates in NUMERIC_KEYS.items():
-            src = next((c for c in candidates if c in raw), None)
-            try:
-                result[key] = float(raw[src]) if src else None
-            except (ValueError, TypeError):
-                result[key] = None
-        for key, candidates in TEXT_KEYS.items():
-            src = next((c for c in candidates if c in raw), None)
-            result[key] = str(raw[src]).strip() if src else None
-        return result
-
-    def read_system(self) -> dict:
-        """System settings (/config/system) plus battery config — not in telemetry."""
-        resp = self._post("/config/system", {"deviceSn": self.device_sn})
-        if not resp.get("success"):
-            raise DeyeApiError(f"Read system failed: {resp.get('msg')}")
-        result = {
-            "work_mode":         resp.get("systemWorkMode", "UNKNOWN"),
-            "max_sell_power":    int(resp.get("maxSellPower", 0)),
-            "max_solar_power":   resp.get("maxSolarPower"),
-            "zero_export_power": resp.get("zeroExportPower"),
-            "energy_pattern":    resp.get("energyPattern"),
-        }
         try:
-            result.update(self.read_battery())
-        except DeyeApiError:
-            pass
+            data_list = resp["deviceDataList"][0]["dataList"]
+        except (KeyError, IndexError, TypeError) as e:
+            raise DeyeApiError(f"Read failed: unexpected answer {e!r}") from e
+        return {d["key"]: d["value"] for d in data_list if d.get("key")}
+
+    def read(self) -> dict:
+        """Telemetry (/device/latest) mapped through the profile — polled every cycle.
+
+        A key this model does not report (or a bad value) is None, not 0: a fake 0
+        would look like a counter reset to the TOTAL_INCREASING energy sensors."""
+        raw = self.read_raw()
+        result: dict = {}
+        for key, src in self.profile.telemetry.items():
+            try:
+                result[key] = float(raw[src])
+            except (KeyError, ValueError, TypeError):
+                result[key] = None
+        for key, src in TEXT_TELEMETRY.items():
+            result[key] = str(raw[src]).strip() if src in raw else None
         return result
 
-    def read_battery(self) -> dict:
-        """Battery config (/config/battery)."""
-        resp = self._post("/config/battery", {"deviceSn": self.device_sn})
+    def read_config(self, path: str) -> dict:
+        """Raw answer of a /config/* read (system, battery)."""
+        resp = self._post(path, {"deviceSn": self.device_sn})
         if not resp.get("success"):
-            raise DeyeApiError(f"Read battery failed: {resp.get('msg')}")
-        return {
-            "battery_capacity_ah":   resp.get("battCapacity"),
-            "battery_low_soc":       resp.get("battLowCapacity"),
-            "battery_shutdown_soc":  resp.get("battShutDownCapacity"),
-            "max_charge_current":    resp.get("maxChargeCurrent"),
-            "max_discharge_current": resp.get("maxDischargeCurrent"),
-        }
+            raise DeyeApiError(f"{path} read failed: {resp.get('msg')}")
+        return resp
 
-    def read_settings(self) -> dict:
-        """Live inverter settings via /strategy/dynamicControl/read (an order, ~5 s)."""
-        order = self._order("/strategy/dynamicControl/read", {"deviceSn": self.device_sn})
+    async def read_settings(self) -> dict:
+        """Live register settings via /strategy/dynamicControl/read — a command through
+        the logger, so only for profiles with a known register map."""
+        if not self.profile.registers:
+            return {}
+        order = await self._order("/strategy/dynamicControl/read", {"deviceSn": self.device_sn})
+        self.last_settings_order = order
         registers = order.get("analysisResult")
         if isinstance(registers, str):
             try:
                 registers = json.loads(registers)
             except ValueError:
                 registers = {}
-        return decode_settings(registers or {})
+        return decode_registers(self.profile, registers if isinstance(registers, dict) else {})
 
     def read_tou(self) -> dict:
         """Read TOU config: the active charge window plus the full schedule."""
-        resp = self._post("/config/tou", {"deviceSn": self.device_sn})
-        if not resp.get("success"):
-            raise DeyeApiError(f"Read TOU failed: {resp.get('msg')}")
+        resp = self.read_config("/config/tou")
+        items = resp.get("timeUseSettingItems") or []
 
-        items = resp.get("timeUseSettingItems", [])
-
-        def fmt(hhmm: str) -> str:
+        def fmt(hhmm) -> str:
             hhmm = str(hhmm).replace(":", "").zfill(4)
             return f"{hhmm[:2]}:{hhmm[2:]}"
 
@@ -332,8 +312,8 @@ class DeyeCloudClient:
                 {"time": fmt(s.get("time", "0000")),
                  "grid_charge": bool(s.get("enableGridCharge")),
                  "generator": bool(s.get("enableGeneration")),
-                 "soc": int(s.get("soc", 0)),
-                 "power": int(s.get("power", 0))}
+                 "soc": _int(s.get("soc"), 0),
+                 "power": _int(s.get("power"))}
                 for s in items
             ],
         }
@@ -344,56 +324,13 @@ class DeyeCloudClient:
             end    = items[charge_idx + 1]
             return {
                 **schedule,
-                "charge_start":  fmt(charge.get("time", "1105")),
-                "charge_end":    fmt(end.get("time", "1355")),
-                "charge_soc":    int(charge.get("soc", 100)),
-                "discharge_soc": int(items[0].get("soc", 6)),
+                "charge_start":  fmt(charge.get("time", TOU_DEFAULTS["charge_start"])),
+                "charge_end":    fmt(end.get("time", TOU_DEFAULTS["charge_end"])),
+                "charge_soc":    _int(charge.get("soc"), TOU_DEFAULTS["charge_soc"]),
+                "discharge_soc": _int(items[0].get("soc"), TOU_DEFAULTS["discharge_soc"]),
             }
 
-        return {**schedule, "charge_start": "11:00", "charge_end": "14:00",
-                "charge_soc": 100, "discharge_soc": 6}
-
-    # ── Control ───────────────────────────────────────────────────────────────
-
-    def set_work_mode(self, mode: str) -> None:
-        self._order("/order/sys/workMode/update",
-                    {"deviceSn": self.device_sn, "workMode": mode})
-
-    def set_energy_pattern(self, pattern: str) -> None:
-        """pattern: BATTERY_FIRST or LOAD_FIRST."""
-        self._order("/order/sys/energyPattern/update",
-                    {"deviceSn": self.device_sn, "energyPattern": pattern})
-
-    def set_power(self, power_type: str, power_w: int) -> None:
-        """power_type: MAX_SELL_POWER, MAX_SOLAR_POWER or ZERO_EXPORT_POWER."""
-        self._order("/order/sys/power/update", {
-            "deviceSn":  self.device_sn,
-            "powerType": power_type,
-            "value":     int(power_w),
-        })
-
-    def set_max_sell_power(self, power_w: int) -> None:
-        self.set_power("MAX_SELL_POWER", power_w)
-
-    def set_solar_sell(self, on: bool) -> None:
-        self._order("/order/sys/solarSell/control",
-                    {"deviceSn": self.device_sn, "action": "on" if on else "off"})
-
-    def set_time_of_use(self, on: bool) -> None:
-        """TOU schedule on (every day) or off; the slots themselves are kept.
-        'days' must be sent explicitly: without it an LP1 inverter ends up with TOU
-        enabled but no active day (register 00F8 = 1 instead of 255)."""
-        payload = {"deviceSn": self.device_sn, "action": "on" if on else "off"}
-        if on:
-            payload["days"] = list(DAYS)
-        self._order("/order/sys/tou/switch", payload)
-
-    def set_grid_peak_shaving(self, on: bool, power_w: int | None = None) -> None:
-        """Cap grid import at power_w (PV and battery cover the rest). Power kept if omitted."""
-        payload = {"deviceSn": self.device_sn, "action": "on" if on else "off"}
-        if power_w is not None:
-            payload["power"] = int(power_w)
-        self._order("/order/gridPeakShaving/control", payload)
+        return {**schedule, **TOU_DEFAULTS}
 
     def read_alerts(self, days: int = 7) -> dict:
         """Inverter alerts of the last `days` days (/device/alertList, max 30 days)."""
@@ -418,56 +355,86 @@ class DeyeCloudClient:
             ],
         }
 
-    def set_battery_param(self, param_type: str, value: int) -> None:
+    # ── Control (async: each is a confirmed command) ─────────────────────────
+
+    async def set_work_mode(self, mode: str) -> None:
+        await self._order("/order/sys/workMode/update",
+                          {"deviceSn": self.device_sn, "workMode": mode})
+
+    async def set_energy_pattern(self, pattern: str) -> None:
+        """pattern: BATTERY_FIRST or LOAD_FIRST."""
+        await self._order("/order/sys/energyPattern/update",
+                          {"deviceSn": self.device_sn, "energyPattern": pattern})
+
+    async def set_power(self, power_type: str, power_w: int) -> None:
+        """power_type: MAX_SELL_POWER, MAX_SOLAR_POWER or ZERO_EXPORT_POWER."""
+        await self._order("/order/sys/power/update", {
+            "deviceSn":  self.device_sn,
+            "powerType": power_type,
+            "value":     int(power_w),
+        })
+
+    async def set_solar_sell(self, on: bool) -> None:
+        await self._order("/order/sys/solarSell/control",
+                          {"deviceSn": self.device_sn, "action": "on" if on else "off"})
+
+    async def set_time_of_use(self, on: bool) -> None:
+        """TOU schedule on (every day) or off; the slots themselves are kept.
+        'days' must be sent explicitly: without it an LP1 inverter ends up with TOU
+        enabled but no active day (register 00F8 = 1 instead of 255)."""
+        payload = {"deviceSn": self.device_sn, "action": "on" if on else "off"}
+        if on:
+            payload["days"] = list(DAYS)
+        await self._order("/order/sys/tou/switch", payload)
+
+    async def set_grid_peak_shaving(self, on: bool, power_w: int | None = None) -> None:
+        """Cap grid import at power_w (PV and battery cover the rest). Power kept if omitted."""
+        payload = {"deviceSn": self.device_sn, "action": "on" if on else "off"}
+        if power_w is not None:
+            payload["power"] = int(power_w)
+        await self._order("/order/gridPeakShaving/control", payload)
+
+    async def set_battery_param(self, param_type: str, value: int) -> None:
         """param_type: MAX_CHARGE_CURRENT, MAX_DISCHARGE_CURRENT, GRID_CHARGE_AMPERE, BATT_LOW."""
-        self._order("/order/battery/parameter/update", {
+        await self._order("/order/battery/parameter/update", {
             "deviceSn":     self.device_sn,
             "paramterType": param_type,  # sic, the Deye API spells it this way
             "value":        int(value),
         })
 
-    def set_battery_mode(self, mode_type: str, on: bool) -> None:
+    async def set_battery_mode(self, mode_type: str, on: bool) -> None:
         """mode_type: GRID_CHARGE or GEN_CHARGE (the inverter's master enable switches)."""
-        self._order("/order/battery/modeControl", {
+        await self._order("/order/battery/modeControl", {
             "deviceSn":        self.device_sn,
             "batteryModeType": mode_type,
             "action":          "on" if on else "off",
         })
 
-    @staticmethod
-    def _snap(hhmm: str) -> str:
-        """'HH:MM' (or 'HHMM') snapped down to a 5-minute boundary."""
-        hhmm = str(hhmm).strip()
-        h = int(hhmm[:2])
-        m = int(hhmm[3:] if ":" in hhmm else hhmm[2:4])
-        return f"{h:02d}:{(m // 5) * 5:02d}"
-
-    def set_tou_slots(self, slots: list[dict]) -> None:
-        """Write the full schedule: up to 6 slots of {time, grid_charge, soc, power?}.
-        Missing slots are padded with 00:00 copies of the last one."""
-        if not 1 <= len(slots) <= 6:
-            raise DeyeApiError("A schedule needs 1 to 6 slots")
+    async def set_tou_slots(self, slots: list[dict]) -> None:
+        """Write the whole schedule: 1 to 6 slots of {time, grid_charge, generator?, soc,
+        power?}. A slot runs from its time to the next slot's time. The inverter always
+        takes 6 slots, so a shorter schedule is padded with 00:00 copies of the last slot
+        (grid charge off): the last given slot then runs on until midnight, and the time
+        from midnight to the first slot uses the last slot's SOC. Start at 00:00 for a
+        plain day schedule. A missing power is the rated power; 0 stays 0."""
         items = [
-            {"time": self._snap(s["time"]),
-             "enableGridCharge": bool(s.get("grid_charge", False)),
-             "enableGeneration": bool(s.get("generator", False)),
-             "power": int(s.get("power") or self._rated_power),
-             "soc": int(s["soc"])}
-            for s in slots
+            {"time": s["time"],
+             "enableGridCharge": s["grid_charge"],
+             "enableGeneration": s["generator"],
+             "power": self.rated_power if s["power"] is None else s["power"],
+             "soc": s["soc"]}
+            for s in validate_slots(slots)
         ]
-        while len(items) < 6:
+        while len(items) < MAX_SLOTS:
             items.append({**items[-1], "time": "00:00", "enableGridCharge": False})
-        self._order("/order/sys/tou/update",
-                    {"deviceSn": self.device_sn, "timeUseSettingItems": items})
+        await self._order("/order/sys/tou/update",
+                          {"deviceSn": self.device_sn, "timeUseSettingItems": items})
 
-    def set_tou(self, charge_start: str, charge_end: str,
-                charge_soc: int, discharge_soc: int) -> None:
+    async def set_tou(self, charge_start: str, charge_end: str,
+                      charge_soc: int, discharge_soc: int) -> None:
         """Simple 3-window TOU: grid charge from start to end, floor SOC otherwise."""
-        self.set_tou_slots([
-            {"time": "00:00",        "grid_charge": False, "soc": discharge_soc},
-            {"time": charge_start,   "grid_charge": True,  "soc": charge_soc},
-            {"time": charge_end,     "grid_charge": False, "soc": discharge_soc},
-            {"time": "00:00",        "grid_charge": False, "soc": discharge_soc},
-            {"time": "00:00",        "grid_charge": False, "soc": discharge_soc},
-            {"time": "00:00",        "grid_charge": False, "soc": discharge_soc},
+        await self.set_tou_slots([
+            {"time": "00:00",      "grid_charge": False, "soc": discharge_soc},
+            {"time": charge_start, "grid_charge": True,  "soc": charge_soc},
+            {"time": charge_end,   "grid_charge": False, "soc": discharge_soc},
         ])

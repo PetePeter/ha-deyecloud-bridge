@@ -10,9 +10,7 @@
           "app_secret": "App Secret",
           "email": "Account Email",
           "password": "Account Password",
-          "rated_power": "Inverter Rated Power (W)",
-          "refresh_interval": "Refresh Interval (seconds)"
-        }
+          "rated_power": "Inverter Rated Power (W)"        }
       },
       "station": {
         "title": "Select Station",
@@ -37,6 +35,17 @@
     },
     "abort": {
       "already_configured": "This inverter is already configured."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Inverter model",
+        "description": "Model profile: which telemetry keys are read and which settings are supported. Detected at setup; change it only if values are missing or wrong.",
+        "data": {
+          "profile": "Model profile"
+        }
+      }
     }
   }
 }

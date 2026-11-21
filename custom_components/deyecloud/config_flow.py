@@ -2,16 +2,18 @@ import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.helpers.selector import (
     SelectSelector, SelectSelectorConfig, SelectSelectorMode,
-    NumberSelector, NumberSelectorConfig, NumberSelectorMode,
 )
 
+from homeassistant.core import callback
+
 from .api import DeyeCloudClient, DeyeApiError
+from .profiles import PROFILES
 from .const import (
-    DOMAIN,
+    DOMAIN, CONF_PROFILE,
     CONF_APP_ID, CONF_APP_SECRET, CONF_EMAIL, CONF_PASSWORD,
     CONF_SERVER, CONF_STATION_ID, CONF_DEVICE_SN,
-    CONF_RATED_POWER, CONF_REFRESH_INTERVAL,
-    DEFAULT_RATED_POWER, DEFAULT_REFRESH_INTERVAL, DEFAULT_SERVER, SERVERS,
+    CONF_RATED_POWER,
+    DEFAULT_RATED_POWER, DEFAULT_SERVER, SERVERS,
 )
 
 _SERVER_OPTIONS = [{"value": k, "label": k} for k in SERVERS]
@@ -25,14 +27,11 @@ CREDS_SCHEMA = vol.Schema({
     vol.Required(CONF_EMAIL):      str,
     vol.Required(CONF_PASSWORD):   str,
     vol.Optional(CONF_RATED_POWER, default=DEFAULT_RATED_POWER): int,
-    vol.Optional(CONF_REFRESH_INTERVAL, default=DEFAULT_REFRESH_INTERVAL):
-        NumberSelector(NumberSelectorConfig(min=30, max=3600, step=30,
-                                            mode=NumberSelectorMode.BOX)),
 })
 
 
 class DeyeCloudConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
-    VERSION = 1
+    VERSION = 2
 
     def __init__(self):
         self._data: dict = {}
@@ -127,4 +126,30 @@ class DeyeCloudConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             (s["name"] for s in self._stations if s["id"] == self._data.get(CONF_STATION_ID)),
             device_sn,
         )
+        # Pin the model profile now (a later firmware key change must not move sources).
+        # Not readable now: setup detects it on its first start.
+        from . import async_detect_profile
+        if profile_id := await async_detect_profile(self.hass, self._data):
+            self._data[CONF_PROFILE] = profile_id
         return self.async_create_entry(title=f"Deye — {station_name}", data=self._data)
+
+    @staticmethod
+    @callback
+    def async_get_options_flow(config_entry):
+        return DeyeCloudOptionsFlow()
+
+
+class DeyeCloudOptionsFlow(config_entries.OptionsFlow):
+    """Override the detected model profile (the entry reloads on save)."""
+
+    async def async_step_init(self, user_input=None):
+        if user_input is not None:
+            return self.async_create_entry(data=user_input)
+        current = self.config_entry.options.get(CONF_PROFILE) or self.config_entry.data.get(CONF_PROFILE)
+        options = [{"value": p.id, "label": p.label} for p in PROFILES.values()]
+        schema = vol.Schema({
+            vol.Required(CONF_PROFILE, default=current): SelectSelector(
+                SelectSelectorConfig(options=options, mode=SelectSelectorMode.DROPDOWN)
+            )
+        })
+        return self.async_show_form(step_id="init", data_schema=schema)

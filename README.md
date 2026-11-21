@@ -44,6 +44,39 @@ Full UI config flow, one device with 16 sensors + a Work Mode selector. Automati
 | `sensor.deye_inverter_battery_discharge_total` | Lifetime battery discharge (kWh) |
 | `select.deye_inverter_work_mode` | Work mode: *Zero Export to CT* / *Zero Export to Load* / *Selling First* |
 
+**Model profiles**
+
+Deye models report the same value under different telemetry keys. The integration pins a
+*profile* per inverter, which maps every value to exactly one key and says which settings the
+model supports:
+
+| Profile | Models | Notes |
+|---------|--------|-------|
+| `three_phase_hybrid` | three-phase hybrids (SG0xLP3, HP3) | L1/L2/L3 grid voltage and inverter output; Grid Import Today derived from the lifetime total |
+| `single_phase_lp1` | single-phase hybrids (SG0xLP1) | L1L2 keys; live register read of grid charge, solar sell, TOU on/off and battery currents |
+
+The profile is detected from the inverter's telemetry when the entry is created (existing
+entries are migrated the same way; three-phase if the inverter can't be read). Change it under
+Settings → Devices & Services → Deye Cloud Inverter → **Configure** if values are missing or wrong.
+
+**Service `deyecloud.set_tou_schedule`**
+
+Writes the full time-of-use schedule (1–6 slots, ascending times, 5-minute steps). With more
+than one inverter configured, pass `config_entry_id` to pick one:
+
+```yaml
+action: deyecloud.set_tou_schedule
+data:
+  config_entry_id: 01J...   # optional with a single inverter
+  slots:
+    - {time: "00:00", grid_charge: false, soc: 15}
+    - {time: "02:00", grid_charge: true, soc: 100}
+    - {time: "07:00", grid_charge: false, soc: 15}
+```
+
+The Charge Target SOC / Discharge Floor SOC numbers and Grid Charge Start / End times edit only
+their own slots of the current schedule.
+
 ---
 
 ### Option B — Plain Python + YAML package (no HACS)
