@@ -31,14 +31,30 @@ def test_power_none_is_rated_but_zero_stays_zero():
     assert [i["power"] for i in items[:2]] == [8000, 0]
 
 
-def test_short_schedule_is_padded_with_midnight_copies_of_the_last_slot():
+def test_short_schedule_is_padded_with_exact_copies_of_the_last_slot():
     items = _write([{"time": "00:00", "soc": 20},
-                    {"time": "0205", "grid_charge": True, "soc": 90, "power": 3000}])
+                    {"time": "2230", "grid_charge": True, "soc": 90, "power": 3000}])
     assert len(items) == 6
-    assert items[1] == {"time": "02:05", "enableGridCharge": True, "enableGeneration": False,
-                        "power": 3000, "soc": 90}
-    assert all(i["time"] == "00:00" and not i["enableGridCharge"] and i["soc"] == 90
-               for i in items[2:])
+    last = {"time": "22:30", "enableGridCharge": True, "enableGeneration": False,
+            "power": 3000, "soc": 90}
+    assert items[1:] == [last] * 5
+
+
+def test_repeated_times_are_accepted():
+    # LP1 user's nightly schedule: 22:30 repeated so grid charge runs on past midnight.
+    slots = [{"time": t, "grid_charge": g, "soc": soc} for t, g, soc in [
+        ("00:00", True, 55), ("00:00", True, 55), ("08:00", False, 15),
+        ("22:30", True, 55), ("22:30", True, 55), ("22:30", True, 55)]]
+    assert [i["time"] for i in _write(slots)] == [
+        "00:00", "00:00", "08:00", "22:30", "22:30", "22:30"]
+
+
+def test_trim_padding_drops_trailing_copies_and_legacy_midnight_filler():
+    a = {"time": "00:00", "grid_charge": False, "generator": False, "soc": 10, "power": 1}
+    b = {**a, "time": "22:30", "grid_charge": True}
+    assert api.trim_padding([a, b, b, b]) == [a, b]
+    assert api.trim_padding([a, a, b]) == [a, a, b]
+    assert api.trim_padding([a, b, {**b, "time": "00:00", "grid_charge": False}]) == [a, b]
 
 
 def test_times_snap_down_to_five_minutes():
@@ -54,8 +70,6 @@ def test_times_snap_down_to_five_minutes():
     ([{"time": "00:00", "soc": -1}], "soc"),
     ([{"time": "00:00", "soc": 10, "power": -5}], "power"),
     ([{"time": "05:00", "soc": 10}, {"time": "02:00", "soc": 10}], "ascending"),
-    ([{"time": "05:00", "soc": 10}, {"time": "05:00", "soc": 20}], "ascending"),
-    ([{"time": "05:01", "soc": 10}, {"time": "05:03", "soc": 20}], "ascending"),  # same 5-min step
 ])
 def test_invalid_schedules_are_rejected_before_sending(slots, msg):
     c = _OrderRecorder()

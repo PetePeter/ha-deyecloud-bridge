@@ -20,7 +20,7 @@ TO_REDACT = {k.lower() for k in (
     "appId", "appSecret", "email", "password", "token", "accessToken",
     "deviceSn", "sn", "serialNumber", "loggerSn", "stationId", "id",
     "lat", "lon", "lng", "latitude", "longitude", "locationLat", "locationLng",
-    "address", "locationAddress",
+    "address", "locationAddress", "createBy",
 )}
 
 

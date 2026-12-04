@@ -55,15 +55,21 @@ def normalize_time(value) -> str:
 
 
 def trim_padding(slots: list[dict]) -> list[dict]:
-    """Drop the trailing 00:00 filler slots (see set_tou_slots) — slot 0 always stays."""
+    """Drop trailing filler slots — exact copies of the slot before (see set_tou_slots),
+    or 00:00 slots after a later one (older padding). Slot 0 always stays."""
     slots = list(slots)
-    while len(slots) > 1 and normalize_time(slots[-1]["time"]) == "00:00":
-        slots.pop()
+    while len(slots) > 1:
+        last, prev = slots[-1], slots[-2]
+        t_last, t_prev = normalize_time(last["time"]), normalize_time(prev["time"])
+        if last == prev or (t_last == "00:00" and t_prev != "00:00"):
+            slots.pop()
+        else:
+            break
     return slots
 
 
 def validate_slots(slots: list[dict]) -> list[dict]:
-    """Normalised copies of 1..6 slots; times strictly ascending, soc 0-100, power >= 0."""
+    """Normalised copies of 1..6 slots; times non-decreasing (repeats allowed), soc 0-100, power >= 0."""
     if not 1 <= len(slots) <= MAX_SLOTS:
         raise DeyeApiError(f"A schedule needs 1 to {MAX_SLOTS} slots")
     out = []
@@ -81,8 +87,8 @@ def validate_slots(slots: list[dict]) -> list[dict]:
             "power": None if power is None else _int(power),
         })
     times = [s["time"] for s in out]
-    if any(a >= b for a, b in zip(times, times[1:])):
-        raise DeyeApiError(f"slot times must be ascending and unique (5-min steps): {times}")
+    if any(a > b for a, b in zip(times, times[1:])):
+        raise DeyeApiError(f"slot times must be ascending (5-min steps): {times}")
     return out
 
 
@@ -413,10 +419,9 @@ class DeyeCloudClient:
     async def set_tou_slots(self, slots: list[dict]) -> None:
         """Write the whole schedule: 1 to 6 slots of {time, grid_charge, generator?, soc,
         power?}. A slot runs from its time to the next slot's time. The inverter always
-        takes 6 slots, so a shorter schedule is padded with 00:00 copies of the last slot
-        (grid charge off): the last given slot then runs on until midnight, and the time
-        from midnight to the first slot uses the last slot's SOC. Start at 00:00 for a
-        plain day schedule. A missing power is the rated power; 0 stays 0."""
+        takes 6 slots, so a shorter schedule is padded with exact copies of the last slot:
+        only slot 6 wraps into slot 1, so the last slot runs on until the first slot's
+        time (00:00 copies would end it at midnight). Repeated times are allowed. A missing power is the rated power; 0 stays 0."""
         items = [
             {"time": s["time"],
              "enableGridCharge": s["grid_charge"],
@@ -426,7 +431,7 @@ class DeyeCloudClient:
             for s in validate_slots(slots)
         ]
         while len(items) < MAX_SLOTS:
-            items.append({**items[-1], "time": "00:00", "enableGridCharge": False})
+            items.append(dict(items[-1]))
         await self._order("/order/sys/tou/update",
                           {"deviceSn": self.device_sn, "timeUseSettingItems": items})
 
