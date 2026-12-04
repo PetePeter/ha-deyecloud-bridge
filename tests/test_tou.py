@@ -192,3 +192,17 @@ def test_read_tou_reports_the_wrapping_window():
     tou = c.read_tou()
     assert (tou["charge_start"], tou["charge_end"], tou["charge_soc"], tou["discharge_soc"]) == (
         "22:30", "08:00", 55, 15)
+
+
+def test_discharge_soc_without_a_charge_window_edits_the_floor_in_place():
+    plain = [{**CACHED[0]}, {**CACHED[3]}]  # 00:00 off 10, 17:00 off 40
+    items, _ = _edit("discharge_soc", 20, {"tou_slots": plain})
+    assert [(i["time"], i["enableGridCharge"], i["soc"]) for i in items[:2]] == [
+        ("00:00", False, 20), ("17:00", False, 40)]
+
+
+def test_read_tou_accepts_times_with_seconds():
+    c = api.DeyeCloudClient("a", "b", "c", "d", "SN")
+    c.read_config = lambda path: {"timeUseSettingItems": [
+        {"time": "00:00:00", "soc": 10}, {"time": "22:30:00", "enableGridCharge": True, "soc": 90}]}
+    assert c.read_tou()["tou_slots"][1]["time"] == "22:30"

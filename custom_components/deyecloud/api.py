@@ -120,19 +120,19 @@ def edit_schedule(slots: list[dict], key: str, value) -> list[dict] | None:
     they are. None when the schedule has no grid-charge window to edit."""
     slots = [dict(s) for s in effective_slots(slots)]
     window = charge_window(slots)
-    if window is None:
-        return None
-    start, end = window
     if key == "discharge_soc":
-        # The floor is the SOC of the slot ending the window; every non-charging slot
-        # sharing it moves with it.
-        if end is None:
+        # The floor is the SOC of the slot ending the window (slot 0 without a window);
+        # every non-charging slot sharing it moves with it.
+        if window is not None and window[1] is None:
             return None
-        floor = slots[end]["soc"]
+        floor = slots[0 if window is None else window[1]]["soc"]
         for s in slots:
             if not s.get("grid_charge") and s["soc"] == floor:
                 s["soc"] = int(value)
         return slots
+    if window is None:
+        return None
+    start, end = window
     if key == "charge_soc":
         # Every slot of the window (it may wrap past midnight into slot 0).
         i = start
@@ -342,7 +342,7 @@ class DeyeCloudClient:
         items = resp.get("timeUseSettingItems") or []
 
         def fmt(hhmm) -> str:
-            hhmm = str(hhmm).replace(":", "").zfill(4)
+            hhmm = str(hhmm).replace(":", "")[:4].zfill(4)
             return f"{hhmm[:2]}:{hhmm[2:]}"
 
         schedule = {
