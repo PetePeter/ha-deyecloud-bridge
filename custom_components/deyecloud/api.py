@@ -92,27 +92,60 @@ def validate_slots(slots: list[dict]) -> list[dict]:
     return out
 
 
+def effective_slots(slots: list[dict]) -> list[dict]:
+    """The slots that actually run: padding trimmed and zero-length slots dropped (a slot
+    whose time equals the next slot's runs for no time). Writing these back gives the
+    same behaviour as the original schedule."""
+    slots = trim_padding(slots)
+    return [s for i, s in enumerate(slots)
+            if i + 1 == len(slots) or normalize_time(s["time"]) != normalize_time(slots[i + 1]["time"])]
+
+
+def charge_window(slots: list[dict]) -> tuple[int, int | None] | None:
+    """(start, end) indexes of the grid-charge window in effective slots, or None.
+    The schedule is cyclic (the last slot runs on into the first), so the window may wrap
+    past midnight. end is the first non-charging slot after it — the floor — or None
+    when every slot charges."""
+    n = len(slots)
+    charging = [bool(s.get("grid_charge")) for s in slots]
+    if not any(charging):
+        return None
+    start = next((i for i in range(n) if charging[i] and not charging[i - 1]), 0)
+    end = next(((start + k) % n for k in range(1, n) if not charging[(start + k) % n]), None)
+    return start, end
+
+
 def edit_schedule(slots: list[dict], key: str, value) -> list[dict] | None:
     """Change one charge-window value in a cached schedule, leaving the other slots as
     they are. None when the schedule has no grid-charge window to edit."""
-    slots = [dict(s) for s in trim_padding(slots)]
+    slots = [dict(s) for s in effective_slots(slots)]
+    window = charge_window(slots)
+    if window is None:
+        return None
+    start, end = window
     if key == "discharge_soc":
-        # The floor is slot 0's SOC; every non-charging slot sharing it moves with it.
-        floor = slots[0]["soc"]
+        # The floor is the SOC of the slot ending the window; every non-charging slot
+        # sharing it moves with it.
+        if end is None:
+            return None
+        floor = slots[end]["soc"]
         for s in slots:
             if not s.get("grid_charge") and s["soc"] == floor:
                 s["soc"] = int(value)
         return slots
-    idx = next((i for i, s in enumerate(slots) if s.get("grid_charge")), None)
-    if idx is None:
-        return None
     if key == "charge_soc":
-        slots[idx]["soc"] = int(value)
+        # Every slot of the window (it may wrap past midnight into slot 0).
+        i = start
+        while slots[i].get("grid_charge"):
+            slots[i]["soc"] = int(value)
+            i = (i + 1) % len(slots)
+            if i == start:
+                break
     elif key == "charge_start":
-        slots[idx]["time"] = value
+        slots[start]["time"] = value
     elif key == "charge_end":
-        if idx + 1 < len(slots):
-            slots[idx + 1]["time"] = value
+        if end is not None:
+            slots[end]["time"] = value
         elif len(slots) < MAX_SLOTS:
             slots.append({**slots[0], "time": value, "grid_charge": False})
         else:
@@ -324,16 +357,16 @@ class DeyeCloudClient:
             ],
         }
 
-        charge_idx = next((i for i, s in enumerate(items) if s.get("enableGridCharge")), None)
-        if charge_idx is not None and charge_idx + 1 < len(items):
-            charge = items[charge_idx]
-            end    = items[charge_idx + 1]
+        slots = effective_slots(schedule["tou_slots"]) if items else []
+        window = charge_window(slots) if slots else None
+        if window is not None and window[1] is not None:
+            start, end = window
             return {
                 **schedule,
-                "charge_start":  fmt(charge.get("time", TOU_DEFAULTS["charge_start"])),
-                "charge_end":    fmt(end.get("time", TOU_DEFAULTS["charge_end"])),
-                "charge_soc":    _int(charge.get("soc"), TOU_DEFAULTS["charge_soc"]),
-                "discharge_soc": _int(items[0].get("soc"), TOU_DEFAULTS["discharge_soc"]),
+                "charge_start":  slots[start]["time"],
+                "charge_end":    slots[end]["time"],
+                "charge_soc":    slots[start]["soc"],
+                "discharge_soc": slots[end]["soc"],
             }
 
         return {**schedule, **TOU_DEFAULTS}

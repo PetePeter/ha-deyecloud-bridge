@@ -142,3 +142,53 @@ def test_decode_config_tolerates_null_max_sell_power():
     out = settings.decode_config(settings.SYSTEM, {"maxSellPower": None, "systemWorkMode": "SELLING_FIRST"})
     assert out["max_sell_power"] is None
     assert out["work_mode"] == "SELLING_FIRST"
+
+
+# LP1 nightly schedule: charge 22:30 -> 08:00 across midnight, floor 15. The repeated
+# 00:00 and 22:30 slots are intentional (only slot 6 wraps into slot 1).
+NIGHTLY = [
+    {"time": t, "grid_charge": g, "generator": False, "soc": soc, "power": 3000}
+    for t, g, soc in [("00:00", True, 55), ("00:00", True, 55), ("08:00", False, 15),
+                      ("22:30", True, 55), ("22:30", True, 55), ("22:30", True, 55)]]
+
+
+def _edit_nightly(key, value):
+    items, _ = _edit(key, value, {"tou_slots": NIGHTLY})
+    return [(i["time"], i["enableGridCharge"], i["soc"]) for i in items]
+
+
+def test_wrapping_window_is_found_across_midnight():
+    slots = api.effective_slots(NIGHTLY)
+    assert [s["time"] for s in slots] == ["00:00", "08:00", "22:30"]
+    start, end = api.charge_window(slots)
+    assert (slots[start]["time"], slots[end]["time"], slots[end]["soc"]) == ("22:30", "08:00", 15)
+
+
+def test_nightly_charge_end_moves_the_real_end():
+    assert _edit_nightly("charge_end", "07:00")[:3] == [
+        ("00:00", True, 55), ("07:00", False, 15), ("22:30", True, 55)]
+
+
+def test_nightly_charge_soc_edits_both_sides_of_midnight():
+    out = _edit_nightly("charge_soc", 80)
+    assert [soc for _, g, soc in out if g] == [80] * 5  # 00:00 and the padded 22:30s
+    assert out[1] == ("08:00", False, 15)
+
+
+def test_nightly_discharge_soc_edits_the_floor():
+    assert _edit_nightly("discharge_soc", 20)[1] == ("08:00", False, 20)
+
+
+def test_nightly_charge_start_moves_the_window_start():
+    out = _edit_nightly("charge_start", "21:00")
+    assert out[2:] == [("21:00", True, 55)] * 4
+
+
+def test_read_tou_reports_the_wrapping_window():
+    c = api.DeyeCloudClient("a", "b", "c", "d", "SN")
+    c.read_config = lambda path: {"touAction": "on", "timeUseSettingItems": [
+        {"time": s["time"].replace(":", ""), "enableGridCharge": s["grid_charge"],
+         "enableGeneration": False, "soc": s["soc"], "power": 3000} for s in NIGHTLY]}
+    tou = c.read_tou()
+    assert (tou["charge_start"], tou["charge_end"], tou["charge_soc"], tou["discharge_soc"]) == (
+        "22:30", "08:00", 55, 15)

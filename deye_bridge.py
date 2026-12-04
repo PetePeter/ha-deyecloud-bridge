@@ -232,7 +232,7 @@ def set_tou(charge_start_hhmm, charge_end_hhmm, charge_soc=100, discharge_soc=6)
       00:00          → discharge (grid off, discharge_soc%)
       charge_start   → charge   (grid on,  charge_soc%)
       charge_end     → discharge (grid off, discharge_soc%)
-      00:00 × 3      → filler   (same as first slot)
+      charge_end × 3 → filler   (copies of the last slot; only slot 6 wraps to slot 1)
     """
     if not DEVICE_SN:
         raise RuntimeError("DEYE_DEVICE_SN not set.")
@@ -247,11 +247,7 @@ def set_tou(charge_start_hhmm, charge_end_hhmm, charge_soc=100, discharge_soc=6)
     slots = [
         slot("00:00", False, discharge_soc),
         slot(start,   True,  charge_soc),
-        slot(end,     False, discharge_soc),
-        slot("00:00", False, discharge_soc),
-        slot("00:00", False, discharge_soc),
-        slot("00:00", False, discharge_soc),
-    ]
+    ] + [slot(end, False, discharge_soc)] * 4
 
     token = get_token()
     resp = _post(f"{BASE}/order/sys/tou/update", {
